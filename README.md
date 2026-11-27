@@ -1,47 +1,115 @@
 # AI Portfolio Tracker & Screener
 
-A daily stock screener and position tracker for long-term holders who want a
-clear, rule-based answer to two questions:
+**A daily stock monitor that tells a long-term investor, in plain language, which
+stocks are moving strongly (up or down) and which of their holdings need attention
+— before a slow decline turns into a large loss.**
 
-1. **What's in a steady uptrend right now, and why?** (and what's weakest)
-2. **Is any of my positions quietly losing value, even while my total is up?**
+It combines an AI agent (for fetching data and reading news) with plain,
+deterministic Python rules (for every decision), so each alert is repeatable and
+explains exactly which rule fired.
 
-Every signal comes from plain, readable rules in `config/settings.yaml`, so the
-same data always gives the same result and every alert names the rule that
-fired. An AI agent only fetches data, reads news and writes the summary; it
-never changes a score.
-
-> **Status: work in progress.** The design and configuration are in place; the
-> data layer, scoring engine, backtest and daily report are being built. See
-> [docs/PLAN.md](docs/PLAN.md) for the roadmap.
-
-> **Not investment advice.** This is a research tool. Signals are prompts to
-> review a position, not buy or sell orders. Backtests are not a promise of
-> future results.
+> **Not investment advice.** Signals are prompts to look at a position, never buy or sell orders.
 
 ---
 
-## What it does
+## How it works
 
-**Screener** (S&P 500 + Nasdaq 100 + liquid stocks outside the indexes + your watchlists)
-- **Trend gate:** price above its 200-day average, 50-day above the 200-day
-- **Score** (equal weights to start, tuned only by backtest):
-  - *Return ÷ volatility* so low-beta steady gainers aren't drowned out by high-beta names
-  - *Smoothness:* steady daily gains (research: these persist more than big jumps)
-  - *Residual strength:* return beyond what the market (beta × SPY) and the sector explain
-  - *Nearness to the 52-week high*
-- **"Why is it moving?":** each move is split into market + sector + stock-specific
-  parts, with news attached to the stock-specific part
-- **Weakest list** for possible shorts, flagged with "check borrow and squeeze risk"
+```mermaid
+flowchart LR
+    subgraph SRC["Data sources"]
+        TV["TradingView<br/>(MCP connector)<br/>prices · watchlists · news"]
+        FH["Finnhub API<br/>P/E · debt · profitability"]
+        GD["Google Drive<br/>broker holdings export"]
+    end
 
-**Position tracker**
-- Alerts at −5% / −10% from your cost
-- Volatility-based (ATR) trailing stop from the highest close since you bought
-- Lagging its sector ETF, closing below its 50-day average, or growing too large a share of the account
-- Earnings coming up within 7 days
+    FETCH["AI agent<br/>fetches the data"]
 
-**Daily email** around noon US Pacific (one hour before the close): your positions,
-top ideas, weakest names, one line on the market.
+    subgraph RULES["Python rules — same input, same output"]
+        M["Momentum rating<br/>Strong up → Strong down"]
+        E["Early signal<br/>moves of ±10% / ±20%<br/>vs 3-month range"]
+        C["Classifier<br/>blue chip · speculative · fund"]
+        P["Position alerts<br/>5% trailing stop (speculative)<br/>bad news only (blue chip)"]
+    end
+
+    WRITE["AI agent<br/>adds relevant news,<br/>writes a short summary"]
+    OUT["Daily email<br/>~12:00 PT, 1 h before close"]
+
+    TV --> FETCH
+    FH --> FETCH
+    GD --> FETCH
+    FETCH --> M
+    FETCH --> E
+    FETCH --> C
+    C --> P
+    M --> WRITE
+    E --> WRITE
+    P --> WRITE
+    WRITE --> OUT
+```
+
+1. **Fetch.** An AI agent pulls prices and watchlists from TradingView, company
+   fundamentals from Finnhub, and the latest holdings export from Google Drive.
+2. **Decide (code, not AI).** Python rules rate every watchlist stock's momentum,
+   flag fast moves early, sort each holding into blue chip / speculative / fund,
+   and check the alert rules for each group.
+3. **Explain.** The agent attaches news only to stocks that triggered something
+   and writes a short email. It cannot change a rating or invent an alert.
+
+### What the email answers
+
+| Question | How it's decided |
+|---|---|
+| Is this stock moving strongly, up or down? | 5 checks (price vs 50/200-day averages, 6-month return vs SPY, distance from 52-week high) → score −5…+5 → *Strong up · Up · Neutral · Down · Strong down* |
+| Did it just start moving? | Fast tag when price is 10% / 20% beyond its 3-month high or low |
+| Which holdings are risky? | *Speculative* if any of: not profitable, P/E > 50, debt/equity > 3, market cap < $50B, listed < 5 years, leveraged ETF. Every reason is listed |
+| When should I hear about a holding? | Speculative: closes 5% below its highest close. Blue chip: only serious bad news (guidance cut, CEO exit, fraud probe, dividend cut…) or a one-day drop of 8%+ |
+
+### Example output (real data, 25 Nov 2026)
+
+```
+SNDK  Strong down  score -3; 6m -65% (SPY -5%); 1m -53%; -75% from 52w high
+NVDA  Strong down  score -3; 6m -30% (SPY -5%); 1m -30%; -39% from 52w high
+ANET  Neutral      score +0; 6m +4% (SPY -5%); 1m -6%; -25% from 52w high
+
+ANT   speculative  not in the S&P 500; not profitable (EPS -16.28, net margin -342.7); high debt (debt/equity 17.3); listed under 5 years (IPO 2026-11-19)
+NVDA  blue_chip
+```
+
+---
+
+## Engineering highlights
+
+- **AI where it helps, code where it must be exact.** The agent handles data
+  access (MCP connectors) and reading news; every rating and alert is plain
+  Python driven by [`config/settings.yaml`](config/settings.yaml), where each
+  threshold has its reason written next to it.
+- **Rules checked against real history.** The sell rule and the early-signal
+  thresholds were tested on daily prices (2011–2026 and 2016–2026 respectively); the measured trade-offs (for
+  example, how often a 10% drop was a false alarm) are recorded in the settings
+  and in [docs/PLAN.md](docs/PLAN.md).
+- **Labelled test cases, like a test set.** [`tests/`](tests) pins known answers
+  (e.g. "SNDK at −75% from its high must rate *Strong down*"), so a rule change
+  can't quietly break a case that was already right.
+- **Missing data is reported, never guessed.** A field the data source doesn't
+  return is shown as *missing*, not treated as a failed check.
+- **Data-quality guards.** Excludes stocks pinned by a pending acquisition,
+  skips implausible returns (e.g. reverse splits), parses messy broker exports
+  (cash lines, footers, options) and lists every skipped row.
+- **Private by design.** Holdings, keys and personal settings are git-ignored;
+  the public repo contains no personal or market data.
+
+## Status
+
+| Part | State |
+|---|---|
+| Momentum rating + early signal | ✅ built, tested |
+| Blue chip / speculative classifier | ✅ built, tested on live Finnhub data |
+| Holdings loader (CSV / Excel, Fidelity tested) | ✅ built |
+| Sell-rule backtest | ✅ built (`src/run_exit_test.py`) |
+| Market-wide screener | ✅ built, switched off in settings |
+| Daily email + scheduled run | 🚧 in progress |
+
+**Tech:** Python (pandas, numpy) · TradingView MCP · Finnhub API · Google Drive · Claude agent
 
 ---
 
@@ -65,6 +133,7 @@ earnings, which is why Finnhub and SEC EDGAR are used for those.
 ```bash
 git clone https://github.com/siddharthj/ai-portfolio-tracker-and-screener.git
 cd ai-portfolio-tracker-and-screener
+pip install -r requirements.txt
 
 # 1. Secrets (git-ignored)
 cp .env.example .env
@@ -72,7 +141,13 @@ cp .env.example .env
 
 # 2. Personal settings (git-ignored)
 cp config/local.example.yaml config/local.yaml
-#    then edit: your email and TradingView watchlist names
+#    then edit: optional overrides (watchlists are read from TradingView automatically)
+```
+
+```bash
+# 3. Your holdings (git-ignored)
+#    Drop CSV or Excel files into data/holdings/ — broker exports are fine.
+#    See data/holdings/README.md for the columns that are recognised.
 ```
 
 On macOS, files starting with `.` are hidden in Finder. Press **Cmd + Shift + .**
@@ -93,11 +168,13 @@ the reason for each default written next to it. Common changes:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `report.max_long_ideas` / `max_short_ideas` | 10 / 10 | Ideas per email |
-| `universe.discovery.min_avg_dollar_volume_30d` | $20M | Liquidity floor for stocks outside the indexes |
+| `universe.discovery.min_avg_dollar_volume` | $20M | Liquidity floor for stocks outside the indexes |
 | `positions.alert_from_cost_pct` | −5, −10 | Alerts from your buy price |
-| `positions.trailing_stop.atr_multiple` | 3.0 | Trailing-stop width (set by backtest) |
+| `positions.speculative.trailing_stop_pct` | 5 | Alert when a speculative holding closes this % below its highest close |
+| `momentum.early_down_pcts` / `early_up_pcts` | 10, 20 | Fast-move tags vs the 3-month range |
+| `report.market_wide_screener` | false | Also scan the whole market for new names |
 | `fundamentals.filter.enabled` | false | Exclude e.g. unprofitable companies from ideas |
+| `positions.holdings_dir` | `data/holdings` | Folder holding your positions files (git-ignored) |
 
 Put personal overrides in `config/local.yaml` rather than editing `settings.yaml`.
 
@@ -139,7 +216,8 @@ it is cached locally and never committed.
 config/settings.yaml        all tunable settings, with reasons
 config/local.example.yaml   template for your personal overrides
 docs/PLAN.md                design, decisions and roadmap
-src/                        engine (in progress)
+src/                        momentum, classifier, holdings loader, screener, backtest
+tests/                      labelled test cases
 data/holdings/              your holdings files (git-ignored)
 reports/                    generated reports (git-ignored)
 ```

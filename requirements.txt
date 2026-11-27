@@ -1,0 +1,5 @@
+# Python 3.10+
+pandas>=2.0      # format="mixed" date parsing needs 2.0+
+numpy>=1.24
+PyYAML>=6.0
+openpyxl>=3.1    # reading Excel holdings files

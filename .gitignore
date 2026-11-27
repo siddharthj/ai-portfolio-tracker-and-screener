@@ -9,6 +9,7 @@
 config/local.yaml
 data/holdings/*
 !data/holdings/.gitkeep
+!data/holdings/README.md
 data/cache/
 reports/
 *.csv

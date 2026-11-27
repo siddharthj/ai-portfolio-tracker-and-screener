@@ -3,5 +3,8 @@
 report:
   email_to: "you@example.com"
 universe:
-  # Names of your TradingView watchlists to always include in the scan
-  watchlists: ["My Watchlist"]
+  # Optional. Default (settings.yaml) is every named TradingView watchlist.
+  # watchlists: ["My Watchlist"]
+classification:
+  overrides:            # symbol: blue_chip | speculative | fund
+    EXAMPLE: blue_chip

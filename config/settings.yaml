@@ -4,12 +4,20 @@
 
 report:
   run_time_pt: "11:45"            # email lands ~noon PT, 1h before the 1pm PT close
-  max_long_ideas: 10
+  # Scope (2026-11-26): watchlist momentum + position alerts only.
+  market_wide_screener: false     # finding new stocks outside your lists
+  short_ideas: false
+  max_long_ideas: 10              # used only if market_wide_screener is true
   max_short_ideas: 10
   news_headlines_per_symbol: 3
   news_only_for_flagged: true     # keeps the email short
 
 universe:
+  # Watchlists are read live from TradingView (MCP) on every run.
+  #   all_custom  - every named list you've made in TradingView (default)
+  #   ["List A"]  - only these lists (set in config/local.yaml)
+  # Colour-flag lists are skipped: they mostly repeat the named lists.
+  watchlists: all_custom
   indexes: ["S&P 500", "NASDAQ 100"]
   discovery:                      # stocks outside the indexes
     enabled: true
@@ -18,10 +26,24 @@ universe:
     # (Lesmond, Schill & Zhou 2004). $20M/day keeps spreads tight; a $50k order
     # is ~0.25% of a day's volume. Market cap is blocked in the TradingView
     # connector, so traded value is the size proxy.
-    min_avg_dollar_volume_30d: 20000000
+    # Average daily traded value. universe.py uses the 30-day average;
+    # stage1.py uses the 10-day one, the only average the TradingView
+    # screener exposes as a single column (AvgValue.Traded_10d).
+    min_avg_dollar_volume: 20000000
     min_history_days: 252         # 12-month momentum needs a full year
   include_adrs: true              # TSM, ASML, etc.
   exclude: [etf, fund, leveraged_etf]   # ETFs are benchmarks only
+
+stage1:                           # TradingView server-side screen -> shortlist
+  # One screener call covers all US stocks; only the shortlist gets daily bars.
+  shortlist_size: 40
+  max_rows_per_call: 700          # TradingView MCP response-size limit
+  # Near-zero volatility at a 52-week high usually means a pending acquisition
+  # (price pinned to the deal). Such stocks have no momentum upside.
+  pinned_max_volatility_m: 0.8    # Volatility.M (%) below this + near high -> excluded
+  pinned_near_high: 0.97
+  # Floor so a very calm stock can't get an extreme return/volatility score.
+  volatility_floor_m: 1.5
 
 trend_gate:                       # must pass to be a long idea
   price_above_sma: 200
@@ -45,7 +67,7 @@ explain:                          # the "why is it moving" split
   earnings_warning_days: 7
 
 shorts:
-  enabled: true
+  enabled: false
   gate:
     price_below_sma: 200
     sma_fast_below_slow: [50, 200]
@@ -53,14 +75,55 @@ shorts:
   # email flags shorts as "check borrow / squeeze risk before acting".
   skip_if_earnings_within_days: 7
 
+momentum:                         # watchlist rating, read by src/momentum.py
+  near_high: 0.85                 # within 15% of 52-week high -> +1
+  far_below_high: 0.75            # more than 25% below 52-week high -> -1
+  strong_score: 3                 # |score| >= 3 -> "Strong up" / "Strong down"
+  # Fast early tag, both directions (see early_signal in src/momentum.py).
+  # 2016-2026 test, 9 stocks: alerts per stock per year / false alarm rate
+  early_down_pcts: [10, 20]       # 10%: 2.1/yr, 66% | 20%: 0.9/yr, 48%
+  early_up_pcts: [10, 20]         # 10%: 2.1/yr, 56% | 20%: 1.2/yr, 32%
+
+classification:                   # blue chip vs speculative, see src/classify.py
+  # Blue chip only if ALL are true; anything else is speculative, with reasons.
+  blue_chip:
+    sp500_member: true
+    min_market_cap_usd_b: 50
+    profitable_ttm: true          # EPS and net margin above zero
+    max_pe: 50                    # above this = "very high P/E"
+    max_debt_to_equity: 3.0       # not applied to banks/insurers (debt is their business)
+    min_years_listed: 5           # new listings have no long track record
+  override_column: class          # optional column in a holdings file
+  # Overrides that survive new broker exports go in config/local.yaml:
+  #   classification: {overrides: {CEG: blue_chip}}
+  overrides: {}
+  # Classes: blue_chip (news-only alerts), speculative (5% trailing alert),
+  # fund (plain ETFs such as GLD: one-day-drop alert only).
+
 positions:
+  # Drop holdings files here (CSV or Excel, broker exports are fine).
+  # This folder is git-ignored: its contents are never committed.
   holdings_dir: data/holdings
+  holdings_file_patterns: ["*.csv", "*.xlsx"]
+  # Where the daily run gets holdings from:
+  #   local        - read holdings_dir directly (needs this computer on)
+  #   google_drive - the agent copies files from the Drive folder below into
+  #                  holdings_dir before each run (works from the cloud)
+  holdings_source: local
+  google_drive_folder: ""         # Drive folder name; set it in config/local.yaml
+  speculative:
+    trailing_stop_pct: 5          # alert when close is 5% below highest close since purchase
+    # Note: volatile stocks often move 5% in a day, so expect frequent alerts.
+    alert_only: true
+  blue_chip:
+    # Silent unless one of these happens:
+    bad_news_categories: [guidance_cut, big_earnings_miss, ceo_or_cfo_exit,
+                          fraud_or_regulatory_probe, accounting_restatement,
+                          dividend_cut, credit_downgrade]
+    one_day_drop_pct: 8           # also mention, with the news that explains it
   alert_from_cost_pct: [-5, -10]
-  trailing_stop:
-    method: atr                   # atr | percent. ATR adapts to each stock's volatility
-    atr_period: 14
-    atr_multiple: 3.0             # set by backtest (candidates 2.5 / 3.0 / 3.5)
-    percent_fallback: 15
+  # The trailing-stop rule lives under positions.speculative (5%). The ATR
+  # stop from the first design was removed (see docs/PLAN.md, sell-rule test).
   lagging:
     vs_sector_1m_pct: -10
     vs_sector_3m_pct: -15
