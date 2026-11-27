@@ -1,0 +1,101 @@
+"""Alert rules in src/report.py, on small made-up data."""
+import sys, yaml
+import pandas as pd
+sys.path.insert(0, "src")
+from report import analyse
+
+S = yaml.safe_load(open("config/settings.yaml"))
+
+def q(close, change, **kw):
+    base = dict(close=close, change=change, SMA50=close, SMA200=close, p1m=0, p6m=0,
+                hi52=close, high_3m=close, low_3m=close)
+    base.update(kw); return base
+
+def run(quotes, hold_rows, cls, highs=None, news=None):
+    inp = {"date": "2026-01-01", "spy": {"close": 100, "change": 0, "p6m": 0},
+           "symbol_map": {k.split(":")[1]: k for k in quotes}, "quotes": quotes,
+           "watchlists": {}, "spec_high_since_start": highs or {}, "news_flags": news or {}}
+    return analyse(inp, pd.DataFrame(hold_rows), cls, S)
+
+def test_cost_alert_only_on_crossing_day():
+    # cost 100; yesterday 93 (-7%), today 88 (-12%) -> crossed -10% today
+    r = run({"N:A": q(88, (88 / 93 - 1) * 100), "AMEX:SPY": q(100, 0)},
+            [{"symbol": "A", "shares": 1, "cost_per_share": 100}], {"A": ["speculative", []]})
+    assert len(r["alerts"]) == 1 and r["alerts"][0]["new"]
+    # already below -10% yesterday -> no alert, only the under-water line
+    r = run({"N:A": q(85, (85 / 88 - 1) * 100), "AMEX:SPY": q(100, 0)},
+            [{"symbol": "A", "shares": 1, "cost_per_share": 100}], {"A": ["speculative", []]})
+    assert r["alerts"] == [] and r["under_water"] == ["A -15%"]
+
+def test_trailing_stop_5pct():
+    r = run({"N:B": q(94, -1), "AMEX:SPY": q(100, 0)},
+            [{"symbol": "B", "shares": 1, "cost_per_share": 50}], {"B": ["speculative", []]}, highs={"B": 100})
+    assert any("trailing alert level" in w for w in r["alerts"][0]["why"])
+
+def test_blue_chip_quiet_unless_big_drop_or_news():
+    hold = [{"symbol": "C", "shares": 1, "cost_per_share": 500}]   # far below cost: still quiet
+    r = run({"N:C": q(100, -3), "AMEX:SPY": q(100, 0)}, hold, {"C": ["blue_chip", []]})
+    assert r["alerts"] == []
+    r = run({"N:C": q(100, -9), "AMEX:SPY": q(100, 0)}, hold, {"C": ["blue_chip", []]})
+    assert r["alerts"] and "down -9.0% today" in r["alerts"][0]["why"][0]
+    r = run({"N:C": q(100, -1), "AMEX:SPY": q(100, 0)}, hold, {"C": ["blue_chip", []]},
+            news={"C": [{"category": "dividend_cut", "title": "C cuts dividend", "link": ""}]})
+    assert r["alerts"] and "dividend cut" in r["alerts"][0]["why"][0]
+
+def test_streak_counting():
+    from build_input import streak
+    assert streak([1, 2, 3, 4, 5, 6, 7, 8]) == (7, 6)          # 7th higher close today -> new
+    assert streak([5, 4, 3, 2, 1]) == (-4, -3)
+    assert streak([1, 2, 3, 2]) == (-1, 2)                     # streak broken today
+    assert streak([1, 2, 2, 3]) == (1, 0)                      # unchanged close breaks a streak
+
+def test_streak_and_big_week_reported():
+    S["momentum"]["streak_days"] = 7
+    quotes = {"N:W": q(100, 1, p1w=12, streak=7, streak_prev=6), "N:X": q(100, 1, p1w=3, streak=8, streak_prev=7),
+              "AMEX:SPY": q(100, 0)}
+    inp = {"date": "d", "spy": {"close": 100, "change": 0, "p6m": 0}, "symbol_map": {}, "quotes": quotes,
+           "watchlists": {"w": ["N:W", "N:X"]}, "spec_high_since_start": {}, "news_flags": {}}
+    r = analyse(inp, pd.DataFrame(columns=["symbol", "shares", "cost_per_share"]), {}, S)
+    streaks = [c for c in r["changes"] if c["kind"] == "streak"]
+    assert [c["symbol"] for c in streaks] == ["W"]            # X reached 7 yesterday: not new
+    assert r["big_week"] == ["W +12%"]
+
+
+def test_allocation_sums_and_concentration():
+    quotes = {"N:A": q(100, 0), "N:B": q(10, 0), "AMEX:SPY": q(100, 0)}
+    inp = {"date": "d", "spy": {"close": 100, "change": 0, "p6m": 0}, "symbol_map": {"A": "N:A", "B": "N:B"},
+           "quotes": quotes, "watchlists": {"AI list": ["N:A"]}, "spec_high_since_start": {}, "news_flags": {},
+           "industries": {"A": "Semiconductors", "B": "Utilities"}}
+    S2 = dict(S); S2["allocation"] = dict(S["allocation"], themes={"AI": "AI list"})
+    hold = pd.DataFrame([{"symbol": "A", "shares": 8, "cost_per_share": 1}, {"symbol": "B", "shares": 20, "cost_per_share": 1}])
+    al = analyse(inp, hold, {"A": ["blue_chip", []], "B": ["blue_chip", []]}, S2)["allocation"]
+    assert al["total"] == 1000                                  # 8*100 + 20*10
+    assert {x["name"]: round(x["pct"], 2) for x in al["sectors"]} == {"Semiconductors": 0.8, "Energy & power": 0.2}
+    assert al["themes"][0]["pct"] == 0.8 and al["themes"][0]["symbols"] == ["A"]
+    assert [c["symbol"] for c in al["concentrated"]] == ["A", "B"]   # both above the 15% limit
+
+
+def test_early_movers_rank_steady_over_spike():
+    from ideas import rank_early
+    rows = pd.DataFrame([
+        # steady climber: +25% month, low volatility, still rising
+        {"symbol": "N:STEADY", "close": 50, "SMA50": 42, "price_52_week_high": 60, "AvgValue.Traded_10d": 5e7,
+         "Perf.1M": 25, "Perf.W": 4, "Volatility.M": 2.0},
+        # spike: +40% month but very volatile
+        {"symbol": "N:SPIKE", "close": 50, "SMA50": 42, "price_52_week_high": 60, "AvgValue.Traded_10d": 5e7,
+         "Perf.1M": 40, "Perf.W": 1, "Volatility.M": 12.0},
+        # fading: up a lot this month but down this week -> excluded
+        {"symbol": "N:FADE", "close": 50, "SMA50": 42, "price_52_week_high": 60, "AvgValue.Traded_10d": 5e7,
+         "Perf.1M": 30, "Perf.W": -3, "Volatility.M": 2.0},
+        # below its 50-day average -> excluded
+        {"symbol": "N:WEAK", "close": 40, "SMA50": 42, "price_52_week_high": 60, "AvgValue.Traded_10d": 5e7,
+         "Perf.1M": 20, "Perf.W": 2, "Volatility.M": 2.0},
+    ])
+    r = rank_early(rows, S)
+    assert list(r["symbol"]) == ["N:STEADY", "N:SPIKE"], list(r["symbol"])
+
+
+if __name__ == "__main__":
+    test_cost_alert_only_on_crossing_day(); test_trailing_stop_5pct()
+    test_blue_chip_quiet_unless_big_drop_or_news(); test_streak_counting()
+    test_streak_and_big_week_reported(); test_allocation_sums_and_concentration(); test_early_movers_rank_steady_over_spike(); print("report tests passed")

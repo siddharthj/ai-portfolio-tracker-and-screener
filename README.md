@@ -60,8 +60,9 @@ flowchart LR
 | Question | How it's decided |
 |---|---|
 | Is this stock moving strongly, up or down? | 5 checks (price vs 50/200-day averages, 6-month return vs SPY, distance from 52-week high) → score −5…+5 → *Strong up · Up · Neutral · Down · Strong down* |
-| Did it just start moving? | Fast tag when price is 10% / 20% beyond its 3-month high or low |
+| Did it just start moving? | Fast tag when price is 10% / 20% beyond its 3-month high or low; 7 up/down days in a row; ±10% in a week |
 | Which holdings are risky? | *Speculative* if any of: not profitable, P/E > 50, debt/equity > 3, market cap < $50B, listed < 5 years, leveraged ETF. Every reason is listed |
+| Where is my money? | Value by sector (Finnhub industry, grouped), your own themes (e.g. % in stocks on your "AI" watchlist), and any single stock above 15% of the total |
 | When should I hear about a holding? | Speculative: closes 5% below its highest close. Blue chip: only serious bad news (guidance cut, CEO exit, fraud probe, dividend cut…) or a one-day drop of 8%+ |
 
 ### Example output (real data, 25 Nov 2026)

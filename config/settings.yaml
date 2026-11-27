@@ -5,9 +5,15 @@
 report:
   run_time_pt: "11:45"            # email lands ~noon PT, 1h before the 1pm PT close
   # Scope (2026-11-26): watchlist momentum + position alerts only.
-  market_wide_screener: false     # finding new stocks outside your lists
+  market_wide_screener: true      # "New ideas": stocks outside your lists and portfolio
   short_ideas: false
-  max_long_ideas: 10              # used only if market_wide_screener is true
+  max_long_ideas: 5               # "New ideas" shown (compact list at the end of the email)
+  # "Early movers": strong last-month gains still rising this week. Short-term
+  # moves reverse more often than 6-12 month trends, so this list is labelled
+  # as less reliable and kept separate.
+  max_early_ideas: 5
+  early_min_1m_pct: 15            # at least +15% over the last month
+  early_finnhub_candidates: 20
   max_short_ideas: 10
   news_headlines_per_symbol: 3
   news_only_for_flagged: true     # keeps the email short
@@ -31,6 +37,10 @@ universe:
     # screener exposes as a single column (AvgValue.Traded_10d).
     min_avg_dollar_volume: 20000000
     min_history_days: 252         # 12-month momentum needs a full year
+    # Mid cap and above. TradingView's connector has no market cap, so Finnhub
+    # checks the top candidates; a stock whose size is unknown is left out.
+    min_market_cap_usd_b: 2
+    finnhub_candidates: 40        # how many top-ranked names get a market-cap check
   include_adrs: true              # TSM, ASML, etc.
   exclude: [etf, fund, leveraged_etf]   # ETFs are benchmarks only
 
@@ -83,6 +93,30 @@ momentum:                         # watchlist rating, read by src/momentum.py
   # 2016-2026 test, 9 stocks: alerts per stock per year / false alarm rate
   early_down_pcts: [10, 20]       # 10%: 2.1/yr, 66% | 20%: 0.9/yr, 48%
   early_up_pcts: [10, 20]         # 10%: 2.1/yr, 56% | 20%: 1.2/yr, 32%
+  # Streaks and big weeks (both directions)
+  streak_days: 7                  # N closes in a row up (or down) -> reported the day it reaches N
+  week_move_pct: 10               # 1-week move of +/-10% or more -> "Big moves this week"
+  # Daily bars are fetched only for holdings and symbols that moved at least this
+  # much in a week (keeps the run to a few dozen calls). Very slow streaks
+  # (under ~2% a week) can be missed.
+  streak_prefilter_week_pct: 2
+
+allocation:                       # "Where your money is" section, by value (shares x price)
+  # Finnhub industry -> broad bucket. Industries not listed show under their own name.
+  sector_buckets:
+    Semiconductors: [Semiconductors]
+    Software & cloud: [Technology]
+    Energy & power: [Electrical Equipment, Utilities, Energy, Oil & Gas]
+    Health care: [Health Care, Pharmaceuticals, Biotechnology, Life Sciences Tools & Services]
+    Media & telecom: [Media, Communications, Telecommunication]
+    Metals & mining: [Metals & Mining]
+  leveraged_etf_bucket: Leveraged ETFs
+  fund_bucket: Funds
+  # Per-ticker overrides and themes go in config/local.yaml, e.g.
+  #   allocation: {sector_overrides: {SNDK: Semiconductors}, themes: {AI: "AI Build out"}}
+  # A theme is the share of your money in holdings that appear on that TradingView watchlist.
+  sector_overrides: {}
+  themes: {}
 
 classification:                   # blue chip vs speculative, see src/classify.py
   # Blue chip only if ALL are true; anything else is speculative, with reasons.
@@ -112,7 +146,8 @@ positions:
   holdings_source: local
   google_drive_folder: ""         # Drive folder name; set it in config/local.yaml
   speculative:
-    trailing_stop_pct: 5          # alert when close is 5% below highest close since purchase
+    trailing_stop_pct: 5          # alert when close is 5% below its highest close since tracking began
+    tracking_start: "2026-11-27"  # broker exports have no purchase dates; highs are tracked from here
     # Note: volatile stocks often move 5% in a day, so expect frequent alerts.
     alert_only: true
   blue_chip:
