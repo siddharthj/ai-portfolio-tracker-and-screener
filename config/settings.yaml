@@ -1,0 +1,95 @@
+# All tunable settings, with the reason for each default.
+# Personal values (email, watchlist names) go in config/local.yaml (git-ignored).
+# Values marked "set by backtest" are placeholders until the backtest picks them.
+
+report:
+  run_time_pt: "11:45"            # email lands ~noon PT, 1h before the 1pm PT close
+  max_long_ideas: 10
+  max_short_ideas: 10
+  news_headlines_per_symbol: 3
+  news_only_for_flagged: true     # keeps the email short
+
+universe:
+  indexes: ["S&P 500", "NASDAQ 100"]
+  discovery:                      # stocks outside the indexes
+    enabled: true
+    min_price: 5                  # excludes penny stocks
+    # Momentum gains in illiquid stocks are mostly eaten by trading costs
+    # (Lesmond, Schill & Zhou 2004). $20M/day keeps spreads tight; a $50k order
+    # is ~0.25% of a day's volume. Market cap is blocked in the TradingView
+    # connector, so traded value is the size proxy.
+    min_avg_dollar_volume_30d: 20000000
+    min_history_days: 252         # 12-month momentum needs a full year
+  include_adrs: true              # TSM, ASML, etc.
+  exclude: [etf, fund, leveraged_etf]   # ETFs are benchmarks only
+
+trend_gate:                       # must pass to be a long idea
+  price_above_sma: 200
+  sma_fast_above_slow: [50, 200]
+
+scoring:
+  # 12-month return skipping the latest month (1-month returns tend to reverse).
+  momentum_months: 12
+  skip_recent_months: 1
+  medium_months: 6
+  # Equal weights to start: no evidence yet to favour one, and equal weights are
+  # the least over-fitted choice. The backtest may change them.
+  weights:
+    vol_adjusted_momentum: 0.25   # return / volatility -> fixes the beta bias
+    smoothness: 0.25              # "frog in the pan": steady gains persist more
+    residual_strength: 0.25       # return beyond beta*SPY and the sector
+    near_52w_high: 0.25           # George & Hwang 2004
+
+explain:                          # the "why is it moving" split
+  components: [market, sector, stock_specific]
+  earnings_warning_days: 7
+
+shorts:
+  enabled: true
+  gate:
+    price_below_sma: 200
+    sma_fast_below_slow: [50, 200]
+  # Borrow cost and short interest are not available from TradingView, so the
+  # email flags shorts as "check borrow / squeeze risk before acting".
+  skip_if_earnings_within_days: 7
+
+positions:
+  holdings_dir: data/holdings
+  alert_from_cost_pct: [-5, -10]
+  trailing_stop:
+    method: atr                   # atr | percent. ATR adapts to each stock's volatility
+    atr_period: 14
+    atr_multiple: 3.0             # set by backtest (candidates 2.5 / 3.0 / 3.5)
+    percent_fallback: 15
+  lagging:
+    vs_sector_1m_pct: -10
+    vs_sector_3m_pct: -15
+  close_below_sma: 50
+  concentration_max_pct: 15       # one stock > 15% of the account
+  sell_discipline: {}             # pending: distribution days vs. scaling out
+
+fundamentals:
+  enabled: true
+  refresh: weekly                 # fundamentals change quarterly
+  sources: [fmp, finnhub, sec_edgar]   # fmp: free key, 250 calls/day
+  flags: [earnings_within_days, revenue_yoy_down, eps_yoy_down]
+  filter:
+    enabled: false                # off until the backtest shows it helps
+    exclude_unprofitable: false
+
+sectors:
+  map_file: config/sector_map.yaml
+  peer_baskets:                   # where a broad ETF is a poor benchmark
+    memory_storage: [MU, SNDK, WDC, STX]
+
+backtest:
+  start: 2011-01-01
+  design_until: 2019-12-31        # rules chosen on this period only
+  judge_from: 2020-01-01          # results judged on unseen data
+  rebalance: monthly
+  top_n: 20
+  cost_bps_round_trip: 20
+  benchmarks: [SPY, QQQ, equal_weight_universe]
+  pass_criteria:                  # fixed before running
+    beats_equal_weight_after_costs: true
+    smaller_max_drawdown_than: equal_weight_universe
