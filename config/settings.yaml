@@ -17,6 +17,14 @@ report:
   max_short_ideas: 10
   news_headlines_per_symbol: 3
   news_only_for_flagged: true     # keeps the email short
+  # Email layout (2026-12-02 redesign): lead with decisions, rank by dollars, show dates ahead.
+  material_position_pct: 2        # positions >= this % of the money get their own row/card
+  decide_option_days: 5           # options expiring within N days that are in/at the money -> "Decide today"
+  coming_up_days: 30              # option expiries and earnings shown this far ahead
+  at_the_money_pct: 1             # |price - strike| / strike below this = "at the money"
+  weekly_day: 0                   # 0 = Monday: allocation, themes and concentration shown that day only
+  max_watchlist_ups: 5
+  watchlist_types: [stock, dr]    # TradingView "type": stocks and ADRs; no funds, futures, crypto, indexes
 
 universe:
   # Watchlists are read live from TradingView (MCP) on every run.

@@ -9,15 +9,18 @@ The agent saves each tool result exactly as returned (no retyping numbers):
   data/run/news_flags.json    {"TICKER": [{"category", "title", "link"}]} (may be {})
   data/run/bars_<EXCHANGE>_<TICKER>.json  get_ohlcv (format=columns, count=12) for
                                 symbols to check for streaks (see RUNBOOK step 7b)
+  data/run/earnings.json      written by src/fetch_earnings.py (optional)
+  data/run/events.json        [{"symbol", "date", "title"}] scheduled dates found in news (optional)
+Options and the positions file date come from data/holdings/ via holdings.py.
 """
 from __future__ import annotations
-import datetime as dt, glob, json, re
+import datetime as dt, glob, json, os, re
 from pathlib import Path
 import yaml
 
 COLS = {"close": "close", "change": "change", "Perf.W": "p1w", "SMA50": "SMA50", "SMA200": "SMA200",
         "Perf.1M": "p1m", "Perf.6M": "p6m", "price_52_week_high": "hi52",
-        "High.3M": "high_3m", "Low.3M": "low_3m"}
+        "High.3M": "high_3m", "Low.3M": "low_3m", "High.All": "ath", "type": "type"}
 RUN = Path("data/run")
 
 
@@ -43,12 +46,13 @@ def streak(closes: list[float]) -> tuple[int, int]:
 
 def main() -> None:
     import sys; sys.path.insert(0, str(Path(__file__).parent))
-    import config
+    import config, holdings
     s = config.load()
     quotes = {}
     for f in sorted(glob.glob(str(RUN / "quotes_*.json"))):
         for sym, d in _load(f)["data"].items():
-            quotes[sym] = {k2: d.get(k) for k, k2 in COLS.items()}
+            rec = quotes.setdefault(sym, {k2: None for k2 in COLS.values()})
+            rec.update({k2: d[k] for k, k2 in COLS.items() if d.get(k) is not None})  # later batches fill gaps
     if "AMEX:SPY" not in quotes:
         raise SystemExit("AMEX:SPY missing from quotes")
 
@@ -82,8 +86,9 @@ def main() -> None:
             quotes[sym]["streak"], quotes[sym]["streak_prev"] = streak(c)
 
     news = _load(RUN / "news_flags.json") if (RUN / "news_flags.json").exists() else {}
+    opt = lambda name, default: json.load(open(RUN / name)) if (RUN / name).exists() else default
     spy = quotes["AMEX:SPY"]
-    inp = {"date": dt.date.today().isoformat(),
+    inp = {"date": os.environ.get("PORTFOLIO_DATE") or dt.date.today().isoformat(),   # override to replay a day
            "spy": {"close": spy["close"], "change": spy["change"], "p6m": spy["p6m"]},
            "qqq": ({k: quotes["NASDAQ:QQQ"][k] for k in ("close", "change", "p6m")}
                    if "NASDAQ:QQQ" in quotes else None),
@@ -92,7 +97,9 @@ def main() -> None:
            "ideas": (json.load(open(RUN / "ideas.json")) if (RUN / "ideas.json").exists() else []),
            "early_ideas": (json.load(open(RUN / "early_ideas.json")) if (RUN / "early_ideas.json").exists() else []),
            "idea_flags": (json.load(open(RUN / "idea_flags.json")) if (RUN / "idea_flags.json").exists() else {}),
-           "quotes": quotes, "watchlists": wl, "spec_high_since_start": highs, "news_flags": news}
+           "quotes": quotes, "watchlists": wl, "spec_high_since_start": highs, "news_flags": news,
+           "options": holdings.load_options(s), "positions_as_of": holdings.as_of(s),
+           "earnings": opt("earnings.json", []), "events": opt("events.json", [])}
     missing = sorted({x for v in wl.values() for x in v} - set(quotes))
     json.dump(inp, open(RUN / "run_input.json", "w"), indent=1)
     print(f"run_input.json: {len(quotes)} quotes, {len(wl)} watchlists, {len(highs)} trailing highs; "

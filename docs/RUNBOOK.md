@@ -28,7 +28,7 @@ Call `list_watchlists`; save the result as `data/run/watchlists.json`.
 
 ## 4. Holdings → TradingView symbols
 ```bash
-python3 -c "import yaml,sys;sys.path.insert(0,'src');import holdings;df,log=holdings.load(yaml.safe_load(open('config/settings.yaml')));print(' '.join(sorted(set(df.symbol))))"
+python3 src/holdings.py        # stock holdings + underlyings of option positions
 ```
 First map each ticker using the watchlists you already saved (an entry such as
 `NASDAQ:NVDA` gives `NVDA -> NASDAQ:NVDA`). Only for tickers not found there,
@@ -45,11 +45,19 @@ This also writes `data/run/industries.json` (used for the sector breakdown).
 from `run_screener` with `{"index": "S&P 500"}`; without it US stocks fail the
 S&P rule.)
 
+Earnings dates for the "Coming up" section (Finnhub, no TradingView calls):
+```bash
+python3 src/fetch_earnings.py $(python3 src/holdings.py)     # -> data/run/earnings.json
+```
+
 ## 6. Quotes
 `get_symbol_data_batch` (max 50 symbols per call) for: every watchlist symbol,
 every `symbol_map` value, `AMEX:SPY` and `NASDAQ:QQQ`, with columns
-`close, change, Perf.W, SMA50, SMA200, Perf.1M, Perf.6M, price_52_week_high, High.3M, Low.3M`.
-Save each result as `data/run/quotes_<n>.json`.
+`close, change, Perf.W, SMA50, SMA200, Perf.1M, Perf.6M, price_52_week_high, High.3M, Low.3M, High.All, type`.
+(`High.All` = all-time high, shown as "From ATH"; `type` keeps funds, futures and crypto out of the
+watchlist section. Neither costs extra calls.)
+Save each result as `data/run/quotes_<n>.json`. Save only the JSON: if the tool appends a
+quota note after it, leave the note out.
 
 ## 7. Price history for holdings (one call each: trailing stop + streak)
 For **every** holding: `get_ohlcv` with `format = columns` and
@@ -70,6 +78,9 @@ For each `blue_chip` holding (and any holding down 8%+ today), `get_news` (limit
 Flag a headline **only** if it clearly reports one of
 `positions.blue_chip.bad_news_categories` in `config/settings.yaml`.
 Do not flag analyst opinions, price targets, or "stock falls" headlines.
+A headline that only announces a **future date** (a ruling, hearing or vote) is not a flag:
+save it to `data/run/events.json` as `[{"symbol", "date": "YYYY-MM-DD", "title", "link"}]` so it shows
+under "Coming up". Example: "UK CMA to make final decision on Microsoft ... by Feb 13".
 Save `{"TICKER": [{"category": ..., "title": ..., "link": ...}]}` as
 `data/run/news_flags.json` (use `{}` when nothing qualifies).
 
@@ -87,7 +98,7 @@ Save `{"TICKER": [{"category": ..., "title": ..., "link": ...}]}` as
    acquisition, merger or buyout**, add it to `data/run/idea_flags.json` as
    `{"TICKER": "pending acquisition: <headline>"}`. Nothing else is a reason to drop an idea.
 
-
+## 9. Build and send
 ```bash
 set -a; . ./.env; set +a
 python3 src/build_input.py

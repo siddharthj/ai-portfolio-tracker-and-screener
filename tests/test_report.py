@@ -95,6 +95,62 @@ def test_early_movers_rank_steady_over_spike():
     assert list(r["symbol"]) == ["N:STEADY", "N:SPIKE"], list(r["symbol"])
 
 
+def test_parse_option_symbols():
+    from holdings import parse_option
+    assert parse_option(" -NVDA261218C160") == {"underlying": "NVDA", "expiry": "2026-12-18", "kind": "call", "strike": 160.0}
+    assert parse_option("-UVXY261204P26")["kind"] == "put"
+    assert parse_option("-SPY261127C740.5")["strike"] == 740.5
+    assert parse_option("NVDA") is None and parse_option("SPAXX**") is None
+
+
+def _redesign_inp(options=(), news=None, earnings=()):
+    quotes = {"N:BIG": q(100, 0, ath=200), "N:LEV": q(10, 0, ath=1e9), "N:UV": q(18, 0), "AMEX:SPY": q(100, 0)}
+    return {"date": "2026-12-02", "spy": {"close": 100, "change": 0, "p6m": 0},
+            "symbol_map": {"BIG": "N:BIG", "LEV": "N:LEV", "UV": "N:UV"}, "quotes": quotes, "watchlists": {},
+            "spec_high_since_start": {}, "news_flags": news or {}, "options": list(options),
+            "earnings": list(earnings), "events": [], "positions_as_of": "2026-11-27"}
+
+
+HOLD = pd.DataFrame([{"symbol": "BIG", "shares": 100, "cost_per_share": 50},
+                     {"symbol": "LEV", "shares": 100, "cost_per_share": 10}])
+CLS = {"BIG": ["blue_chip", []], "LEV": ["speculative", ["leveraged/inverse ETF"]]}
+
+
+def test_option_expiring_in_the_money_is_a_decision():
+    o = {"underlying": "UV", "expiry": "2026-12-04", "kind": "put", "strike": 26.0, "contracts": 5}
+    r = analyse(_redesign_inp([o]), HOLD, CLS, S)
+    d = [x for x in r["decide"] if x["kind"] == "option"]
+    assert len(d) == 1 and round(d[0]["stake"]) == 4000            # (26 - 18) x 500
+    assert "short 500 UV" in " ".join(d[0]["lines"])               # no shares held -> exercise makes a short
+    assert r["positions_age_days"] == 5
+
+
+def test_far_option_goes_to_coming_up_and_expired_is_noted():
+    far = {"underlying": "BIG", "expiry": "2026-12-18", "kind": "call", "strike": 90.0, "contracts": -1}
+    old = {"underlying": "BIG", "expiry": "2026-11-27", "kind": "call", "strike": 90.0, "contracts": 1}
+    r = analyse(_redesign_inp([far, old]), HOLD, CLS, S)
+    assert not [x for x in r["decide"] if x["kind"] == "option"]
+    c = [x for x in r["coming_up"] if "expires" in x["title"]]
+    assert c and "100 of your shares are sold at $90" in c[0]["detail"]   # covered call, in the money
+    assert r["option_notes"] and "expired" in r["option_notes"][0]
+
+
+def test_decisions_ranked_by_dollars_and_ath_hidden_for_leveraged():
+    o = {"underlying": "UV", "expiry": "2026-12-04", "kind": "put", "strike": 26.0, "contracts": 5}
+    news = {"BIG": [{"category": "guidance_cut", "title": "BIG cuts guidance", "link": ""}]}
+    r = analyse(_redesign_inp([o], news), HOLD, CLS, S)
+    assert [d["kind"] for d in r["decide"]] == ["news", "option"]   # $10,000 position before $4,000 option
+    pos = {p["symbol"]: p for p in r["positions"]}
+    assert pos["BIG"]["from_ath"] == -0.5 and pos["LEV"]["from_ath"] is None
+
+
+def test_quiet_day_subject():
+    from report import render
+    r = analyse(_redesign_inp(), HOLD, CLS, S)
+    subject, html_, text = render(r)
+    assert "nothing to decide" in subject and "Nothing to decide today" in html_
+
+
 if __name__ == "__main__":
     test_cost_alert_only_on_crossing_day(); test_trailing_stop_5pct()
     test_blue_chip_quiet_unless_big_drop_or_news(); test_streak_counting()
