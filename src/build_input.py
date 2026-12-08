@@ -11,6 +11,7 @@ The agent saves each tool result exactly as returned (no retyping numbers):
                                 symbols to check for streaks (see RUNBOOK step 7b)
   data/run/earnings.json      written by src/fetch_earnings.py (optional)
   data/run/events.json        [{"symbol", "date", "title"}] scheduled dates found in news (optional)
+  data/run/weekly_<TICKER>.json  get_ohlcv (interval=1W, count=53, format=columns) per holding
 Options and the positions file date come from data/holdings/ via holdings.py.
 """
 from __future__ import annotations
@@ -88,6 +89,12 @@ def main() -> None:
     news = _load(RUN / "news_flags.json") if (RUN / "news_flags.json").exists() else {}
     opt = lambda name, default: json.load(open(RUN / name)) if (RUN / name).exists() else default
     spy = quotes["AMEX:SPY"]
+    # 1 year of weekly bars per holding (RUNBOOK step 7c): used for "last bottom" and the 52-week low
+    weekly = {}
+    for f in sorted(glob.glob(str(RUN / "weekly_*.json"))):
+        b = _load(f).get("bars", {})
+        if b.get("t") and b.get("l"):
+            weekly[re.sub(r"^weekly_|\.json$", "", Path(f).name)] = {"t": b["t"], "l": b["l"]}
     inp = {"date": os.environ.get("PORTFOLIO_DATE") or dt.date.today().isoformat(),   # override to replay a day
            "spy": {"close": spy["close"], "change": spy["change"], "p6m": spy["p6m"]},
            "qqq": ({k: quotes["NASDAQ:QQQ"][k] for k in ("close", "change", "p6m")}
@@ -98,6 +105,7 @@ def main() -> None:
            "early_ideas": (json.load(open(RUN / "early_ideas.json")) if (RUN / "early_ideas.json").exists() else []),
            "idea_flags": (json.load(open(RUN / "idea_flags.json")) if (RUN / "idea_flags.json").exists() else {}),
            "quotes": quotes, "watchlists": wl, "spec_high_since_start": highs, "news_flags": news,
+           "weekly": weekly,
            "options": holdings.load_options(s), "positions_as_of": holdings.as_of(s),
            "earnings": opt("earnings.json", []), "events": opt("events.json", [])}
     missing = sorted({x for v in wl.values() for x in v} - set(quotes))

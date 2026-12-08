@@ -78,6 +78,40 @@ def allocation(positions: list, hold: pd.DataFrame, inp: dict, cls: dict, s: dic
             "concentrated": [{"symbol": x, "pct": p} for x, p in big], "concentration_limit": limit}
 
 
+def last_bottom(t: list, lows: list, before: int = 2) -> tuple[float, int] | None:
+    """Most recent weekly swing low in the bars given (about a year): a week whose low is below each of the
+    `before` weeks ahead of it and not undercut by any later week. Returns (low, unix time of that week)."""
+    n = len(lows)
+    for i in range(n - 1, before - 1, -1):
+        if all(lows[i] < lows[j] for j in range(i - before, i)) and all(lows[i] <= lows[j] for j in range(i + 1, n)):
+            return lows[i], t[i]
+    if not n:
+        return None
+    i = min(range(n), key=lambda k: lows[k])
+    return lows[i], t[i]
+
+
+def _index_rows(inp: dict, s: dict) -> list:
+    """SPY and QQQ: price, today, distance from all-time high, rise from the last bottom, momentum."""
+    kw = {k: s["momentum"][k] for k in ("near_high", "far_below_high", "strong_score") if k in s.get("momentum", {})}
+    spy6 = inp["spy"].get("p6m")
+    rows = []
+    for tv in ("AMEX:SPY", "NASDAQ:QQQ"):
+        d = inp["quotes"].get(tv)
+        if not d or d.get("close") is None:
+            continue
+        t = tv.split(":")[1]
+        w = inp.get("weekly", {}).get(t)
+        b = last_bottom(w["t"], w["l"]) if w else None
+        lab, score, _ = rate(_row(d), spy6, **kw)
+        rows.append({"symbol": t, "close": d["close"], "change": d.get("change") or 0,
+                     "from_ath": d["close"] / d["ath"] - 1 if d.get("ath") else None,
+                     "from_bottom": d["close"] / b[0] - 1 if b else None,
+                     "bottom_date": dt.datetime.fromtimestamp(b[1], dt.timezone.utc).date().isoformat() if b else None,
+                     "score": score, "momentum": lab})
+    return rows
+
+
 def _quote_for(ticker: str, inp: dict) -> dict | None:
     q = inp["quotes"]
     tv = inp.get("symbol_map", {}).get(ticker)
@@ -93,7 +127,7 @@ def _when(d: dt.date, today: dt.date) -> str:
 
 
 def actions(inp: dict, hold: pd.DataFrame, cls: dict, s: dict, positions: list, alerts: list,
-            alloc: dict, changes: list, wl: list, strong_down: list) -> dict:
+            alloc: dict, changes: list, wl: list, strong_down: list, wl_rows: list | None = None) -> dict:
     """Turn rules into: decisions due today (ranked by dollars), dated events ahead,
     momentum changes in holdings, and watchlist stocks that turned up."""
     rc = s["report"]
@@ -104,6 +138,12 @@ def actions(inp: dict, hold: pd.DataFrame, cls: dict, s: dict, positions: list, 
     total = sum(p["value"] for p in positions) or 1.0
     for p in positions:
         p["weight"] = p["value"] / total
+        w = inp.get("weekly", {}).get(p["symbol"])
+        b = last_bottom(w["t"], w["l"]) if w else None
+        p["bottom"] = b[0] if b else None
+        p["bottom_date"] = dt.datetime.fromtimestamp(b[1], dt.timezone.utc).date().isoformat() if b else None
+        p["from_bottom"] = (p["close"] / b[0] - 1) if b and b[0] else None
+        p["low52"] = min(w["l"]) if w else None
     by_sym = {p["symbol"]: p for p in positions}
     day_usd = sum(p["day_usd"] for p in positions)
     material = rc.get("material_position_pct", 2) / 100
@@ -218,10 +258,17 @@ def actions(inp: dict, hold: pd.DataFrame, cls: dict, s: dict, positions: list, 
                            for p in positions if p["momentum"] != p["momentum_prev"]), key=lambda c: -c["weight"])
     owned = {p["tv"] for p in positions}
     types = set(rc.get("watchlist_types", ["stock", "dr"]))
-    ups = [c for c in changes if c["kind"] == "rating" and c["to"] in ("Up", "Strong up") and c.get("up")
-           and c.get("full") not in owned and (c.get("type") in types if c.get("type") else
-                                                 not re.match(r"^(TVC|CME|CBOT|NYMEX|COMEX|BINANCE|BYBIT|COINBASE|BSE|NSE|CBOE|AMEX)", c.get("full", "")))]
-    ups.sort(key=lambda c: (-c["score"], -(c.get("p1w") or 0)))
+    NONSTOCK = r"^(TVC|CME|CBOT|NYMEX|COMEX|BINANCE|BYBIT|COINBASE|BSE|NSE|CBOE|AMEX)"
+    pool = [w for w in (wl_rows or []) if w["full"] not in owned
+            and (w["type"] in types if w.get("type") else not re.match(NONSTOCK, w["full"]))]
+    for w in pool:
+        if w["label"] != w["label_prev"] and w["label"] in ("Up", "Strong up") and w["score"] > w["score_prev"]:
+            w["rank"], w["why"] = 0, f"Turned up today: {w['label_prev']} → {w['label']}"
+        elif w["score"] > w["score_prev"] and w["score"] > 0:
+            w["rank"], w["why"] = 1, f"Momentum improving: {w['score_prev']:+d} → {w['score']:+d}"
+        else:
+            w["rank"], w["why"] = 2, f"Strong momentum: {w['label']}"
+    ups = sorted(pool, key=lambda w: (w["rank"], -w["score"], -(w.get("p1w") or 0)))
 
     as_of = inp.get("positions_as_of")
     age = (today - dt.date.fromisoformat(as_of)).days if as_of else None
@@ -231,6 +278,8 @@ def actions(inp: dict, hold: pd.DataFrame, cls: dict, s: dict, positions: list, 
             "held_changes": held_changes, "watch_ups": ups[: rc.get("max_watchlist_ups", 5)],
             "material": material, "positions_as_of": as_of_txt, "max_watch": rc.get("max_watchlist_ups", 5), "positions_age_days": age,
             "weekly": today.weekday() == rc.get("weekly_day", 0),
+            "vix": inp["quotes"].get("TVC:VIX"),
+            "indexes": _index_rows(inp, s),
             "backdrop": {"holdings_down": sum(1 for p in positions if p["score"] < 0), "holdings": len(positions),
                          "watch_strong_down": len(strong_down), "watch": len(wl)}}
 
@@ -304,6 +353,7 @@ def analyse(inp: dict, hold: pd.DataFrame, cls: dict, s: dict) -> dict:
                "day_usd": float(h["shares"]) * (d["close"] - p_y) if p_y else 0.0,
                "from_ath": None if lev or not d.get("ath") else d["close"] / d["ath"] - 1,
                "above200": (d["close"] > d["SMA200"]) if d.get("SMA200") else None,
+               "p1w": d.get("p1w"), "p1m": d.get("p1m"), "ath": d.get("ath"),
                "high_since_start": hi}
         positions.append(rec)
         (alerts if why else quiet).append(rec)
@@ -311,7 +361,7 @@ def analyse(inp: dict, hold: pd.DataFrame, cls: dict, s: dict) -> dict:
 
     # ---- watchlists: only what changed today, plus the strong lists ----
     wl = sorted({x for lst in inp["watchlists"].values() for x in lst if x in q})
-    changes, strong_up, strong_down, big_week = [], [], [], []
+    changes, strong_up, strong_down, big_week, wl_rows = [], [], [], [], []
     for sym in wl:
         d = q[sym]
         lab, score, why = rate(_row(d), spy6, **kw)
@@ -333,6 +383,11 @@ def analyse(inp: dict, hold: pd.DataFrame, cls: dict, s: dict) -> dict:
                             "text": f"{abs(n)} {'up' if n > 0 else 'down'} days in a row"})
         if d.get("p1w") is not None and abs(d["p1w"]) >= mcfg["week_move_pct"]:
             big_week.append((short, d["p1w"]))
+        if p:
+            sc_y = rate(_row(d, p), spy6, **kw)[1]
+            wl_rows.append({"symbol": short, "full": sym, "type": d.get("type"), "score": score, "score_prev": sc_y,
+                            "label": lab, "label_prev": lab_y, "change": d.get("change"), "p1w": d.get("p1w"),
+                            "p1m": d.get("p1m"), "from_ath": (d["close"] / d["ath"] - 1) if d.get("ath") else None})
         if lab == "Strong up":
             strong_up.append(short)
         elif lab == "Strong down":
@@ -343,7 +398,7 @@ def analyse(inp: dict, hold: pd.DataFrame, cls: dict, s: dict) -> dict:
     flags = inp.get("idea_flags", {})               # e.g. {"IPAR": "pending acquisition: <headline>"}
     ideas = [i for i in inp.get("ideas", []) if i["symbol"] not in flags][: s["report"]["max_long_ideas"]]
     early = [i for i in inp.get("early_ideas", []) if i["symbol"] not in flags][: s["report"].get("max_early_ideas", 5)]
-    extra = actions(inp, hold, cls, s, positions, alerts, alloc, changes, wl, strong_down)
+    extra = actions(inp, hold, cls, s, positions, alerts, alloc, changes, wl, strong_down, wl_rows)
     return {**extra, "date": inp["date"], "spy": inp["spy"], "qqq": inp.get("qqq"), "alerts": alerts, "quiet": quiet,
             "big_week": [f"{sym} {w:+.0f}%" for sym, w in big_week],
             "allocation": alloc, "ideas": ideas, "early_ideas": early,
@@ -415,30 +470,56 @@ def _subject(r: dict) -> str:
     elif lead:
         hint = f" ({lead['symbol']} news)"
     head = f"{n} to decide{hint}" if n else "nothing to decide"
-    return f"Portfolio {d:%b} {d.day} · {head} · {_usd(r['day_usd'], True)} today"
+    spy = r["spy"]["change"]
+    return f"Market {d:%b} {d.day} · S&P 500 {spy:+.1f}% · {head}"
+
+
+def _index_table(rows: list, grey: str) -> str:
+    if not rows:
+        return ""
+    th = f"padding:4px 4px;font-size:11px;color:{grey};text-transform:uppercase;letter-spacing:.03em;text-align:right"
+    td = "padding:4px 4px;font-size:13px;text-align:right;white-space:nowrap;vertical-align:top"
+    out = [f"<table style='border-collapse:collapse;width:100%;margin-top:8px'><tr><th style='{th};text-align:left'></th>"
+           f"<th style='{th}'>Price</th><th style='{th}'>From ATH</th><th style='{th}'>Off bottom</th><th style='{th}'>Mom.</th></tr>"]
+    for x in rows:
+        bd = _date(x["bottom_date"]) if x.get("bottom_date") else None
+        out.append(f"<tr><td style='{td};text-align:left'><b>{x['symbol']}</b></td><td style='{td}'>{x['close']:,.2f}</td>"
+                   f"<td style='{td}'>{_pct(x['from_ath'], 1, color=False)}</td>"
+                   f"<td style='{td}'>{_pct(x['from_bottom'], 1)}"
+                   + (f"<div style='font-size:11px;color:{grey}'>{bd:%b} {bd.day}</div>" if bd else "") + "</td>"
+                   f"<td style='{td}'>{_mom_html({'score': x['score']})}</td></tr>")
+    return "".join(out) + "</table>"
 
 
 def render(r: dict) -> tuple[str, str, str]:
     e = html.escape
     subject = _subject(r)
     today = _date(r["date"])
-    TD = "padding:8px 6px;border-bottom:1px solid #eaecef;font-size:13px;vertical-align:top"
+    TD = "padding:8px 4px;border-bottom:1px solid #eaecef;font-size:13px;vertical-align:top"
     NUM = TD + ";text-align:right;white-space:nowrap"
-    TH = (f"padding:6px;font-size:11px;color:{GREY};text-transform:uppercase;letter-spacing:.03em;"
+    TH = (f"padding:6px 4px;font-size:11px;color:{GREY};text-transform:uppercase;letter-spacing:.03em;"
           "border-bottom:1px solid #d0d7de;text-align:left")
     H2 = "font-size:17px;margin:26px 0 4px"
     SUB = f"font-size:12px;color:{GREY};margin-bottom:8px"
     H = [f"<div style='font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:640px;margin:0 auto;"
          f"color:{INK};line-height:1.45'>"]
 
-    # header: the money, then the market
-    spy, qqq = r["spy"], r.get("qqq")
+    # header: the market first, no portfolio numbers
+    spy, qqq, vix = r["spy"], r.get("qqq"), r.get("vix")
     mkt = f"S&amp;P 500 {_pct(spy['change'] / 100, 1)}" + (f" · Nasdaq 100 {_pct(qqq['change'] / 100, 1)}" if qqq else "")
+    if vix and vix.get("close") is not None:
+        mkt += f" · VIX {vix['close']:.1f} <span style='color:{GREY}'>({'+' if vix['change'] >= 0 else '−'}{abs(vix['change']):.0f}%)</span>"
+    pos_all = r["positions"]
+    up_today = sum(1 for p in pos_all if p["change"] > 0)
+    pos_mom = sum(1 for p in pos_all if p["score"] > 0)
+    n_dec = len(r["decide"]) + (1 if r["stops"] else 0)
     H.append(f"<div style='padding:16px 18px;background:#f6f8fa;border-radius:10px'>"
              f"<div style='font-size:12px;color:{GREY}'>{today:%a %b} {today.day} · midday check, about an hour before the close</div>"
-             f"<div style='font-size:24px;font-weight:700;margin-top:4px'>{_usd(r['total'])} "
-             f"<span style='font-size:16px'>{_usd_html(r['day_usd'])} today ({_pct(r['day_pct'], 2)})</span></div>"
-             f"<div style='font-size:13px;color:{GREY};margin-top:2px'>{mkt} · stocks and ETFs only, options not included</div>")
+             f"<div style='font-size:20px;font-weight:700;margin-top:4px'>{mkt}</div>"
+             + _index_table(r.get("indexes", []), GREY) +
+             f"<div style='font-size:13px;color:#57606a;margin-top:4px'>Your {len(pos_all)} stocks: <b>{up_today}</b> up today · "
+             f"<b>{pos_mom}</b> with positive momentum"
+             + (f" · <b style='color:{RED}'>{n_dec} to decide</b> below" if n_dec else " · nothing to decide") + "</div>")
     if r.get("positions_age_days") and r["positions_age_days"] >= 2:
         H.append(f"<div style='font-size:12px;color:{AMBER};margin-top:8px'>⚠ Positions come from your "
                  f"{e(r['positions_as_of'])} export ({r['positions_age_days']} days old). Upload a new one to keep this accurate.</div>")
@@ -447,7 +528,6 @@ def render(r: dict) -> tuple[str, str, str]:
     H.append("</div>")
 
     # 1) decide today
-    n_dec = len(r["decide"]) + (1 if r["stops"] else 0)
     H.append(f"<h2 style='{H2}'>Decide today <span style='color:{GREY};font-weight:400'>· {n_dec}</span></h2>")
     if not n_dec:
         H.append(f"<div style='border-left:4px solid {GREEN};background:#f6fff8;padding:10px 14px;border-radius:6px;"
@@ -487,17 +567,68 @@ def render(r: dict) -> tuple[str, str, str]:
                      + (f"{c['weight']:.1%}" if c.get("weight") else "") + "</td></tr>")
         H.append("</table>")
 
+    # 0) your stocks, market view: where each one stands (no money)
+    mv = sorted(pos_all, key=lambda p: (-p["score"], -(p["from_bottom"] or 0)))
+    H.append(f"<h2 style='{H2}'>Momentum list: your stocks</h2><div style='{SUB}'>Strongest momentum first. "
+             "<b>From ATH</b> = below the all-time high. <b>Off bottom</b> = above the last bottom of the past year "
+             "(most recent weekly low not undercut since), with its date. Mom. = momentum, −5 to +5; ▲▲/▼▼ = strong.</div>")
+    THm = TH.replace("padding:6px", "padding:6px 4px")
+    H.append(f"<table style='border-collapse:collapse;width:100%'><tr><th style='{THm}'>Stock</th>"
+             f"<th style='{THm};text-align:right'>Price</th><th style='{THm};text-align:right'>Today</th>"
+             f"<th style='{THm};text-align:right'>From ATH</th><th style='{THm};text-align:right'>Off bottom</th>"
+             f"<th style='{THm};text-align:right'>Mom.</th></tr>")
+    TDm = "padding:7px 4px;border-bottom:1px solid #eaecef;font-size:13px;vertical-align:top"
+    NUMm = TDm + ";text-align:right;white-space:nowrap"
+    THm = TH.replace("padding:6px", "padding:6px 4px")
+    for p in mv:
+        bd = _date(p["bottom_date"]) if p.get("bottom_date") else None
+        bcell = (f"{_pct(p['from_bottom'])}<div style='font-size:11px;color:{GREY}'>{bd:%b} {bd.day}</div>"
+                 if bd else _pct(None))
+        H.append(f"<tr><td style='{TDm};white-space:nowrap'><b>{e(p['symbol'])}</b></td>"
+                 f"<td style='{NUMm}'>{p['close']:,.2f}</td>"
+                 f"<td style='{NUMm}'>{_pct(p['change'] / 100, 1)}</td>"
+                 f"<td style='{NUMm}'>{_pct(p['from_ath'], color=False)}</td>"
+                 f"<td style='{NUMm}'>{bcell}</td>"
+                 f"<td style='{NUMm}'>{_mom_html(p)}</td></tr>")
+    H.append("</table>")
+    if r["held_changes"]:
+        H.append(f"<div style='font-size:13px;margin-top:10px'><b>Momentum changed today:</b> "
+                 + " · ".join(f"<span style='color:{GREEN if c['up'] else RED}'>{'▲' if c['up'] else '▼'}</span> "
+                              f"<b>{e(c['symbol'])}</b> {e(c['from'])} → {e(c['to'])}" for c in r["held_changes"]) + "</div>")
+
+    # 4) watchlist: always up to N stocks you don't own, best first
+    if r["watch_ups"]:
+        H.append(f"<h2 style='{H2}'>Watchlist: top {len(r['watch_ups'])}</h2><div style='{SUB}'>Stocks you don't own on "
+                 "your watchlists. First those that turned up today, then those whose momentum improved today, then the "
+                 "strongest momentum.</div>"
+                 f"<table style='border-collapse:collapse;width:100%'><tr><th style='{TH}'>Stock</th>"
+                 f"<th style='{TH};text-align:right'>Today</th><th style='{TH};text-align:right'>1W</th>"
+                 f"<th style='{TH};text-align:right'>From ATH</th><th style='{TH};text-align:right'>Mom.</th></tr>")
+        for c in r["watch_ups"]:
+            H.append(f"<tr><td style='{TD}'><b>{e(c['symbol'])}</b><div style='font-size:11px;color:{GREY}'>{e(c['why'])}</div></td>"
+                     f"<td style='{NUM}'>{_pct((c.get('change') or 0) / 100, 1)}</td>"
+                     f"<td style='{NUM}'>{_pct((c.get('p1w') or 0) / 100)}</td>"
+                     f"<td style='{NUM}'>{_pct(c.get('from_ath'), color=False)}</td>"
+                     f"<td style='{NUM}'>{_mom_html(c)}</td></tr>")
+        H.append("</table>")
+    b = r["backdrop"]
+    H.append(f"<div style='font-size:13px;color:#57606a;margin-top:12px'>Backdrop: {b['holdings_down']} of your "
+             f"{b['holdings']} holdings have negative momentum; {b['watch_strong_down']} of {b['watch']} watchlist symbols "
+             "are in strong downtrends.</div>")
+
     # 3) positions: biggest first, momentum kept
     pos = sorted(r["positions"], key=lambda p: -p["value"])
     big = [p for p in pos if p["weight"] >= r["material"]]
     small = [p for p in pos if p["weight"] < r["material"]]
-    H.append(f"<h2 style='{H2}'>Your biggest positions</h2><div style='{SUB}'>{len(big)} positions of "
+    H.append(f"<h2 style='{H2}'>Your positions</h2><div style='font-size:14px;margin-bottom:4px'><b>{_usd(r['total'])}</b> "
+             f"{_usd_html(r['day_usd'])} today ({_pct(r['day_pct'], 2)}) <span style='color:{GREY};font-size:12px'>"
+             f"stocks and ETFs only, options not included</span></div><div style='{SUB}'>{len(big)} positions of "
              f"{r['material'] * 100:.0f}%+ hold {sum(p['weight'] for p in big):.0%} of your money. Momentum: score −5 to +5 "
              "from 5 checks (50- and 200-day averages, 6 months vs S&amp;P 500, 52-week high); ▲▲/▼▼ = strong.</div>")
     H.append(f"<table style='border-collapse:collapse;width:100%'><tr><th style='{TH}'>Stock</th>"
              f"<th style='{TH};text-align:right'>Value</th><th style='{TH};text-align:right'>Today</th>"
              f"<th style='{TH};text-align:right'>vs cost</th><th style='{TH};text-align:right'>From ATH</th>"
-             f"<th style='{TH};text-align:right'>Momentum</th></tr>")
+             f"<th style='{TH};text-align:right'>Mom.</th></tr>")
     for p in big:
         H.append(f"<tr><td style='{TD};white-space:nowrap'><b>{e(p['symbol'])}</b> <span style='color:{GREY};font-size:12px'>"
                  f"{p['weight']:.0%}</span></td>"
@@ -516,30 +647,6 @@ def render(r: dict) -> tuple[str, str, str]:
     if lev:
         H.append(f"<div style='font-size:12px;color:{GREY};margin-top:6px'>No all-time high for leveraged ETFs "
                  f"({e(', '.join(lev))}): daily resets and reverse splits make it meaningless.</div>")
-    if r["held_changes"]:
-        H.append(f"<div style='font-size:13px;margin-top:10px'><b>Momentum changed today:</b> "
-                 + " · ".join(f"<span style='color:{GREEN if c['up'] else RED}'>{'▲' if c['up'] else '▼'}</span> "
-                              f"<b>{e(c['symbol'])}</b> {e(c['from'])} → {e(c['to'])}" for c in r["held_changes"]) + "</div>")
-
-    # 4) watchlist: stocks you don't own that turned up
-    if r["watch_ups"]:
-        H.append(f"<h2 style='{H2}'>Watchlist: turned up today</h2><div style='{SUB}'>Stocks you don't own whose momentum "
-                 f"improved to Up or Strong up today (up to {r['max_watch']}).</div>"
-                 f"<table style='border-collapse:collapse;width:100%'><tr><th style='{TH}'>Stock</th><th style='{TH}'>Change</th>"
-                 f"<th style='{TH};text-align:right'>1W</th><th style='{TH};text-align:right'>1M</th>"
-                 f"<th style='{TH};text-align:right'>From ATH</th></tr>")
-        for c in r["watch_ups"]:
-            H.append(f"<tr><td style='{TD}'><b>{e(c['symbol'])}</b></td><td style='{TD}'>{e(c['from'])} → {e(c['to'])} "
-                     f"<span style='color:{GREY}'>({_mom(c['score'])})</span></td>"
-                     f"<td style='{TD};text-align:right'>{_pct((c.get('p1w') or 0) / 100)}</td>"
-                     f"<td style='{TD};text-align:right'>{_pct((c.get('p1m') or 0) / 100)}</td>"
-                     f"<td style='{TD};text-align:right'>{_pct(c.get('from_ath'), color=False)}</td></tr>")
-        H.append("</table>")
-    b = r["backdrop"]
-    H.append(f"<div style='font-size:13px;color:#57606a;margin-top:12px'>Backdrop: {b['holdings_down']} of your "
-             f"{b['holdings']} holdings have negative momentum; {b['watch_strong_down']} of {b['watch']} watchlist symbols "
-             "are in strong downtrends.</div>")
-
     # 5) weekly: where the money is
     al = r["allocation"]
     if r.get("weekly"):
@@ -571,8 +678,14 @@ def render(r: dict) -> tuple[str, str, str]:
              "it does not recommend trades. Allocation and concentration appear on Mondays.</p></div>")
 
     # plain-text version
-    T = [subject, "", f"{_usd(r['total'])}  {_usd(r['day_usd'], True)} today ({r['day_pct'] * 100:+.2f}%)  |  "
-         f"S&P 500 {spy['change']:+.1f}%" + (f"  Nasdaq 100 {qqq['change']:+.1f}%" if qqq else "")]
+    T = [subject, "", f"S&P 500 {spy['change']:+.1f}%" + (f"  Nasdaq 100 {qqq['change']:+.1f}%" if qqq else "")
+         + (f"  VIX {vix['close']:.1f}" if vix and vix.get("close") is not None else ""),
+         f"Your {len(pos_all)} stocks: {up_today} up today, {pos_mom} with positive momentum, {n_dec} to decide"]
+    for x in r.get("indexes", []):
+        pc = lambda v: "—" if v is None else f"{v * 100:+.1f}%"
+        T.append(f"{x['symbol']:4} {x['close']:,.2f}  from ATH {pc(x['from_ath'])}  off bottom {pc(x['from_bottom'])}"
+                 + (f" ({_date(x['bottom_date']):%b} {_date(x['bottom_date']).day})" if x.get("bottom_date") else "")
+                 + f"  momentum {_mom(x['score'])}")
     if r.get("positions_age_days") and r["positions_age_days"] >= 2:
         T.append(f"! Positions from your {r['positions_as_of']} export ({r['positions_age_days']} days old).")
     T += [f"! {n}." for n in r.get("option_notes", [])]
@@ -587,7 +700,21 @@ def render(r: dict) -> tuple[str, str, str]:
               for x in r["stops"]]
     if r["coming_up"]:
         T += ["", "COMING UP"] + [f"- {c['date']:%a %b %d}: {c['title']}. {c['detail']}" for c in r["coming_up"]]
-    T += ["", "YOUR BIGGEST POSITIONS", f"{'Stock':7}{'Weight':>7}{'Value':>11}{'Today':>9}{'vs cost':>9}{'ATH':>7}  Momentum"]
+    T += ["", "MOMENTUM LIST: YOUR STOCKS (strongest first)",
+          f"{'Stock':7}{'Price':>10}{'Today':>8}{'ATH':>7}{'Off bottom':>12}  Momentum"]
+    for p in mv:
+        bd = _date(p["bottom_date"]) if p.get("bottom_date") else None
+        pc = lambda x: "—" if x is None else f"{x * 100:+.0f}%"
+        when = f" {bd:%b} {bd.day}" if bd else ""
+        T.append(f"{p['symbol']:7}{p['close']:>10,.2f}{p['change']:>+7.1f}%{pc(p['from_ath']):>7}"
+                 f"{pc(p['from_bottom']):>6}{when:>7}  {_mom(p['score'])}")
+    if r["held_changes"]:
+        T.append("Momentum changed today: " + "; ".join(f"{c['symbol']} {c['from']} -> {c['to']}" for c in r["held_changes"]))
+    if r["watch_ups"]:
+        T += ["", f"WATCHLIST: TOP {len(r['watch_ups'])}"] + [f"- {c['symbol']}: {c['why']} ({_mom(c['score'])}, "
+                                                              f"{(c.get('change') or 0):+.1f}% today)" for c in r["watch_ups"]]
+    T.append(f"Backdrop: {b['holdings_down']} of {b['holdings']} holdings with negative momentum.")
+    T += ["", f"YOUR POSITIONS: {_usd(r['total'])}  {_usd(r['day_usd'], True)} today ({r['day_pct'] * 100:+.2f}%)", f"{'Stock':7}{'Weight':>7}{'Value':>11}{'Today':>9}{'vs cost':>9}{'ATH':>7}  Momentum"]
     fmt = lambda x: "—" if x is None else f"{x * 100:+.0f}%"
     for p in big:
         T.append(f"{p['symbol']:7}{p['weight'] * 100:6.0f}%{_usd(p['value']):>11}{_usd(p['day_usd'], True):>9}"
@@ -595,12 +722,6 @@ def render(r: dict) -> tuple[str, str, str]:
                  + (f" (was {p['score_prev']:+d})" if p["score_prev"] != p["score"] else ""))
     if small:
         T.append(f"+ {len(small)} smaller positions: {', '.join(p['symbol'] for p in small)}")
-    if r["held_changes"]:
-        T.append("Momentum changed today: " + "; ".join(f"{c['symbol']} {c['from']} -> {c['to']}" for c in r["held_changes"]))
-    if r["watch_ups"]:
-        T += ["", "WATCHLIST: TURNED UP TODAY"] + [f"- {c['symbol']}: {c['from']} -> {c['to']} ({_mom(c['score'])})"
-                                                   for c in r["watch_ups"]]
-    T.append(f"Backdrop: {b['holdings_down']} of {b['holdings']} holdings with negative momentum.")
     if r.get("weekly"):
         T += ["", "WEEKLY: WHERE YOUR MONEY IS"]
         T += [f"{t['name']} theme: {t['pct'] * 100:.0f}%" for t in al["themes"]]

@@ -69,9 +69,16 @@ Only for watchlist symbols that are not holdings and whose `Perf.W` is at least
 `momentum.streak_prefilter_week_pct` up or down: `get_ohlcv` with `count = 12`,
 `format = columns`. Save as `data/run/bars_<EXCHANGE>_<TICKER>.json`.
 
-Tool-call budget: TradingView limits calls per day. A typical run is about
-1 + 5 + holdings + streak candidates + blue-chip news calls (roughly 60–100).
-If the quota runs short, skip step 7b first.
+## 7c. One year of weekly bars (for "Off bottom")
+For every holding **and** `AMEX:SPY` and `NASDAQ:QQQ`: `get_ohlcv` with `interval = 1W`, `count = 53`,
+`format = columns`. Save as `data/run/weekly_<TICKER>.json` (e.g. `weekly_SPY.json`). Without these files
+the email still works and shows "—" under "Off bottom".
+
+Tool-call budget: TradingView limits calls per minute and per day.
+- **Make TradingView calls one after another, never several at once.** A burst of parallel calls trips a
+  10-minute cooldown. If a cooldown starts, wait it out and continue.
+- A typical run is about 1 + 5 + holdings (step 7) + holdings + 2 (step 7c) + blue-chip news calls.
+- If the daily quota runs short, skip in this order: step 7b, then step 8b, then step 7c.
 
 ## 8. Blue-chip news (the only judgement step)
 For each `blue_chip` holding (and any holding down 8%+ today), `get_news` (limit 10).

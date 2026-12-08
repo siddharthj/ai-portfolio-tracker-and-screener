@@ -151,6 +151,42 @@ def test_quiet_day_subject():
     assert "nothing to decide" in subject and "Nothing to decide today" in html_
 
 
+def test_last_bottom_is_most_recent_unbroken_swing_low():
+    from report import last_bottom
+    t = list(range(10))
+    lows = [10, 8, 9, 12, 11, 7, 9, 10, 9.5, 11]       # swing low 7 at week 5, never undercut after
+    assert last_bottom(t, lows) == (7, 5)
+    lows2 = [10, 8, 9, 12, 11, 7, 9, 10, 9.5, 6.5]     # a new low this week becomes the bottom
+    assert last_bottom(t, lows2) == (6.5, 9)
+
+
+def test_index_rows_and_off_bottom_in_market_view():
+    inp = _redesign_inp()
+    inp["quotes"]["AMEX:SPY"] = q(100, 0, ath=125)
+    inp["weekly"] = {"SPY": {"t": [1, 2, 3, 4], "l": [90, 85, 80, 95]},
+                     "BIG": {"t": [1, 2, 3, 4], "l": [120, 90, 80, 85]}}
+    r = analyse(inp, HOLD, CLS, S)
+    spy = r["indexes"][0]
+    assert spy["symbol"] == "SPY" and round(spy["from_ath"], 6) == -0.2 and round(spy["from_bottom"], 6) == 0.25
+    big = {p["symbol"]: p for p in r["positions"]}["BIG"]
+    assert round(big["from_bottom"], 6) == 0.25 and big["low52"] == 80
+
+
+def test_watchlist_always_fills_to_five_and_sections_in_order():
+    from report import render
+    inp = _redesign_inp()
+    for i in range(7):
+        inp["quotes"][f"N:W{i}"] = q(100 + i, 1, ath=200)
+    inp["watchlists"] = {"wl": [f"N:W{i}" for i in range(7)]}
+    r = analyse(inp, HOLD, CLS, S)
+    assert len(r["watch_ups"]) == 5 and all(w["why"] for w in r["watch_ups"])
+    _, html_, text = render(r)
+    order = [html_.index(h) for h in ("Decide today", "Coming up", "Momentum list", "Watchlist: top", "Your positions")
+             if h in html_]
+    assert order == sorted(order)
+    assert html_.index("SPY") < html_.index("Decide today")       # market header first, no money on top
+
+
 if __name__ == "__main__":
     test_cost_alert_only_on_crossing_day(); test_trailing_stop_5pct()
     test_blue_chip_quiet_unless_big_drop_or_news(); test_streak_counting()
